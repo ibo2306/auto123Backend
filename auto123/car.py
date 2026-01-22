@@ -14,4 +14,5 @@ class CarModel(BaseModel):
     colour: Optional[str] = None
     first_registration: str
     city: str
+    type: Optional[str] = None  # Kleinwagen, Limousine, Kombi, SUV, Van, Transporter, Coupe, Cabrio
 

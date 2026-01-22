@@ -1,15 +1,15 @@
 from typing import Optional
-
 import uvicorn
 from fastapi import FastAPI
 from pymongo import MongoClient
 from bson import ObjectId
 from fastapi.middleware.cors import CORSMiddleware
 from dotenv import load_dotenv
-load_dotenv()
+from pathlib import Path
+env_path = Path(__file__).parent / ".env"
+load_dotenv(env_path)
 import os
 import re
-
 from datetime import datetime, timedelta
 from passlib.context import CryptContext
 from jose import jwt, JWTError
@@ -81,7 +81,8 @@ def card_doc_to_dict(doc) -> dict:
             "price":doc["price"],
             "colour":doc["colour"],
             "first_registration":doc["first_registration"],
-            "city":doc["city"]
+            "city":doc["city"],
+            "type": doc.get("type")
         }
 
 app = FastAPI()
@@ -118,6 +119,7 @@ def read_cards(
     colour: Optional[str] = None,
     price_max: Optional[int] = None,
     reg_min: Optional[int] = None,
+    type: Optional[str] = None,
     limit: int = 60
 ):
     query: dict = {}
@@ -131,13 +133,13 @@ def read_cards(
         query["city"] = ci_equals(city)
     if colour:
         query["colour"] = ci_equals(colour)
+    if type:
+        query["type"] = ci_equals(type)
 
-    # Preisfilter (bis)
+
     if price_max is not None:
         query["price"] = {"$lte": int(price_max)}
 
-    # Erstzulassung (ab)
-    # Hinweis: wenn first_registration bei dir als String gespeichert ist, lassen wir es als String.
     if reg_min is not None:
         reg_min_int = int(reg_min)
 
@@ -155,6 +157,36 @@ def read_cards(
         result.append(card_doc_to_dict(car))
     return result
 
+
+@app.get("/brands")
+def get_brands():
+
+    brands = car_collection.distinct("brand")
+    return sorted([b for b in brands if b])
+
+
+@app.get("/models")
+def get_models(brand: Optional[str] = None):
+
+    if brand:
+        models = car_collection.distinct("model", {"brand": ci_equals(brand)})
+    else:
+        models = car_collection.distinct("model")
+    return sorted([m for m in models if m])
+
+
+@app.get("/card/{card_id}")
+def get_card(card_id: str):
+
+    try:
+        car = car_collection.find_one({"_id": ObjectId(card_id)})
+        if not car:
+            raise HTTPException(status_code=404, detail="Auto nicht gefunden")
+        return card_doc_to_dict(car)
+    except Exception:
+        raise HTTPException(status_code=404, detail="Auto nicht gefunden")
+
+
 @app.post("/card")
 def create_card(car: CarModel):
     doc = {
@@ -168,7 +200,8 @@ def create_card(car: CarModel):
         "price": car.price,
         "colour": car.colour,
         "first_registration": car.first_registration,
-        "city": car.city
+        "city": car.city,
+        "type": car.type
     }
     result = car_collection.insert_one(doc)
     saved = car_collection.find_one({"_id": result.inserted_id})
@@ -176,9 +209,6 @@ def create_card(car: CarModel):
 
 
 def get_car_context(limit: int = 5) -> str:
-    """
-    Holt Autos aus der DB und baut einen Text-Kontext für die KI.
-    """
     cars = car_collection.find().limit(limit)
 
     if not cars:
@@ -273,10 +303,8 @@ def chat(message: dict):
     if not user_msg:
         return {"error": "message field is required"}
 
-    # 1️⃣ Filter anwenden
     cars = get_filtered_cars(user_msg)
 
-    # 👉 Autos aus DB als Kontext
     car_context = build_car_context(cars)
 
     system_prompt = f"""
@@ -343,6 +371,54 @@ def me(current_user: dict = Depends(get_current_user)):
     return current_user
 
 
+@app.get("/favorites")
+def get_favorites(current_user: dict = Depends(get_current_user)):
+    user = users_collection.find_one({"_id": ObjectId(current_user["id"])})
+    favorite_ids = user.get("favorites", [])
+
+
+    cars = []
+    for car_id in favorite_ids:
+        try:
+            car = car_collection.find_one({"_id": ObjectId(car_id)})
+            if car:
+                cars.append(card_doc_to_dict(car))
+        except:
+            pass
+    return cars
+
+
+@app.post("/favorites/{car_id}")
+def add_favorite(car_id: str, current_user: dict = Depends(get_current_user)):
+
+    car = car_collection.find_one({"_id": ObjectId(car_id)})
+    if not car:
+        raise HTTPException(status_code=404, detail="Auto nicht gefunden")
+
+
+    users_collection.update_one(
+        {"_id": ObjectId(current_user["id"])},
+        {"$addToSet": {"favorites": car_id}}
+    )
+    return {"message": "Zu Favoriten hinzugefügt"}
+
+
+@app.delete("/favorites/{car_id}")
+def remove_favorite(car_id: str, current_user: dict = Depends(get_current_user)):
+
+    users_collection.update_one(
+        {"_id": ObjectId(current_user["id"])},
+        {"$pull": {"favorites": car_id}}
+    )
+    return {"message": "Aus Favoriten entfernt"}
+
+
+@app.get("/favorites/check/{car_id}")
+def check_favorite(car_id: str, current_user: dict = Depends(get_current_user)):
+
+    user = users_collection.find_one({"_id": ObjectId(current_user["id"])})
+    favorites = user.get("favorites", [])
+    return {"isFavorite": car_id in favorites}
 
 if __name__ == "__main__":
     uvicorn.run(app, host="0.0.0.0", port=8000)
